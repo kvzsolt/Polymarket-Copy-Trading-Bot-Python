@@ -87,70 +87,162 @@ Read these in order:
 
 ## 🚀 Getting Started
 
-### 1. Setup Environment
-Ensure you have Python 3.11 or higher installed (3.13 is currently unsupported).
+### 1. Install the Bot
 
-**Using `uv` (Recommended):**
+For a native run, use Python 3.11 or 3.12. If Docker Compose will run both
+services, skip to configuration.
+
+**Using `uv`**
+
 ```bash
-uv venv
+uv sync --frozen --python 3.12 --extra dev
 source .venv/bin/activate
-uv sync --frozen --extra dev
 ```
 
-**Using standard `pip`:**
+**Using `pip`**
+
 ```bash
-python3 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+python -m pip install --no-deps -e .
 ```
 
 ### 2. Configure
-Copy the configuration templates to set up your environment:
+
+From the deployment directory, create any missing local configuration files.
 
 ```bash
-cp config/runtime.local.example.yml config/runtime.local.yml
-cp secrets.env.example secrets.env
+test -e config/runtime.local.yml || cp config/runtime.local.example.yml config/runtime.local.yml
+test -e secrets.env || cp secrets.env.example secrets.env
 chmod 600 secrets.env
 ```
-Put public/local overrides in `config/runtime.local.yml`. Open `secrets.env`
-and add only sensitive nested settings:
-```env
-POSTGRES_PASSWORD=choose-a-unique-database-password
-PMCOPY__WALLET__PRIVATE_KEY=0xYourHexPrivateKey
-PMCOPY__DATABASE__DSN=postgresql://bot:password@localhost/polymarket_copytrading_python
+
+In `config/runtime.local.yml`, set `wallet.funder_address` to your public
+wallet address, replace the placeholder in `leader.wallets` with the wallets
+you want to follow, and keep `execution.trading_mode: paper` for the first run.
+
+Set the connection in `secrets.env` using the database name, login role, and
+password you will use in PostgreSQL. The default name and role are
+`polymarket_copytrading_python` and `bot`.
+
+```dotenv
+PMCOPY__DATABASE__DSN=postgresql://bot:replace-with-your-password@localhost:5432/polymarket_copytrading_python
+PMCOPY__NETWORK__RPC_URL=https://polygon-mainnet.g.alchemy.com/v2/your-api-key
 ```
-The local YAML and secrets paths are resolved from the process working
-directory, so launch `pmcopy` from this deployment directory. Packaged
-`runtime.yml` and `trader_discovery.yaml` remain the canonical defaults.
-Keep `execution.trading_mode: paper` through validation. Live startup requires
-`execution.trading_mode: live` **and** a separate database-backed resume command.
-The private key is the only Polymarket auth secret. The unified SDK uses it for
-L1 credential create-or-derive, keeps the resulting L2 HMAC credentials in
-memory, and derives the Deposit Wallet used with signature type 3. Do not add
-CLOB API credentials or a signature type to `secrets.env`.
 
-### 3. Run
-Launch the bot using the Operator CLI.
+Use a working Polygon HTTPS RPC URL for the startup checks. If you use
+on-chain detection, set `PMCOPY__ONCHAIN_DETECTION__ONCHAIN_WS_URL` to the
+provider's Polygon WebSocket URL.
 
-**Native Execution:**
+Use `localhost` when running the bot on the host, including when only
+PostgreSQL runs in Docker. Use `postgres` as the host when both services run in
+Compose. Percent-encode reserved characters in the DSN password.
+
+For the Compose PostgreSQL service, also set `POSTGRES_PASSWORD` in
+`secrets.env` to the same password in its original, unencoded form.
+
+Paper mode uses the public funder address. Live mode uses
+`PMCOPY__WALLET__PRIVATE_KEY` for authentication. The SDK derives the CLOB
+credentials in memory and signs for the Deposit Wallet with signature type 3.
+See the [live trading guide](docs/04-live-trading.md) for setup and the separate
+database-backed resume command.
+
+### 3. Set Up PostgreSQL
+
+If the database in the DSN already exists, verify that the configured role
+can log in and manage the bot's schema, then continue to startup.
+
+#### Native PostgreSQL
+
+Install PostgreSQL 16 and the `psql` client for your OS. If your Linux package
+provides a `postgresql` systemd service, start it with
+`sudo systemctl start postgresql`.
+
+Open `psql` as the local PostgreSQL administrator. On a typical Linux setup,
+use `sudo -u postgres psql -d postgres`. Check for the role and database using
+your names from the DSN.
+
+```sql
+\du bot
+\l polymarket_copytrading_python
+```
+
+If the role is missing, create it and enter the DSN password when prompted.
+
+```sql
+CREATE ROLE bot LOGIN;
+\password bot
+```
+
+If the database is missing, create it with the bot role as owner, then exit
+`psql` with `\q`.
+
+```sql
+CREATE DATABASE polymarket_copytrading_python OWNER bot;
+```
+
+Verify the login from the shell. Enter the same password when prompted.
+
 ```bash
-# Activate virtual environment if not already active
-source .venv/bin/activate
+psql -h localhost -p 5432 -U bot -d polymarket_copytrading_python -W -c 'SELECT current_database(), current_user;'
+```
 
-# Run using the configured fail-closed mode
+#### PostgreSQL in Docker Compose
+
+```bash
+docker compose up -d --wait postgres
+```
+
+On an empty volume, Compose creates the `bot` role and
+`polymarket_copytrading_python` database using `POSTGRES_PASSWORD`. An existing
+volume retains its databases and passwords, so use the credentials already
+configured for that database.
+
+### 4. Start the Bot
+
+Run these commands from the deployment directory so the bot can load
+`secrets.env` and `config/runtime.local.yml`.
+
+`pmcopy trading status` applies the schema migrations before displaying the
+trading state. Run it before `doctor` on a new database. Live order submission
+starts paused on a fresh database.
+
+**Run the bot on the host**
+
+```bash
+source .venv/bin/activate
+pmcopy config validate
+pmcopy trading status
+pmcopy doctor --paper
 pmcopy run
 ```
 
-**Docker Execution:**
+With the metrics server enabled, run
+`curl -sS -i http://127.0.0.1:9102/health/ready` from another terminal.
+An HTTP 503 response lists the readiness checks that are still failing.
+
+**Run both services in Docker Compose**
+
+Set the DSN host to `postgres` and complete the PostgreSQL setup above before
+starting the bot. On a fresh Compose deployment, the `chown` step makes
+the host `log/` directory writable by the container's `botuser`.
+
 ```bash
-docker compose up -d
+mkdir -p log
+docker compose build bot
+docker compose run --rm --no-deps --user root --entrypoint chown bot botuser:botuser /app/log
+docker compose run --rm --entrypoint pmcopy bot trading status
+docker compose run --rm --entrypoint pmcopy bot doctor --paper
+docker compose up -d bot
+docker compose logs -f bot
 ```
 
-### 4. CLI Tools & Testing
+### 5. CLI Tools & Testing
 The bot includes an Operator CLI for manual interventions and checks:
 ```bash
 source .venv/bin/activate
-pmcopy doctor
+pmcopy doctor --paper
 pmcopy drift
 pmcopy rotate-traders
 pmcopy trading status
